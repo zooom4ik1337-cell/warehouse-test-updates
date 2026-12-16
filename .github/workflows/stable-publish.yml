@@ -1,0 +1,79 @@
+name: Publish TEST stable
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Promote verified stable draft (recovery only)
+        type: boolean
+        default: false
+      build:
+        description: Stable draft build number
+        required: true
+        type: string
+      sha256:
+        description: Verified candidate SHA-256
+        required: true
+        type: string
+  repository_dispatch:
+    types: [test-stable-candidate]
+permissions:
+  contents: read
+concurrency:
+  group: test-release-publisher
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'zooom4ik1337-cell/warehouse-test-updates' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Verify signed candidate and promote
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH: ${{ inputs.publish }}
+          BUILD: ${{ github.event.client_payload.build || inputs.build }}
+          DIGEST: ${{ github.event.client_payload.sha256 || inputs.sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$BUILD" =~ ^[1-9][0-9]{0,9}$ ]]
+          (( BUILD <= 2100000000 ))
+          [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          REPO="$GITHUB_REPOSITORY"
+          TAG="test-$BUILD"
+          gh release view "$TAG" -R "$REPO" --json isDraft,isPrerelease --jq '.isDraft and (.isPrerelease|not)' | grep -qx true
+          mkdir candidate stable
+          gh release download "$TAG" -R "$REPO" -p warehouse-test.apk -p version.json -p sha256.txt -D candidate
+          echo "$DIGEST  candidate/warehouse-test.apk" | sha256sum -c -
+          TOOLS=$(find "${ANDROID_HOME:?}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          "$TOOLS/apksigner" verify --print-certs candidate/warehouse-test.apk > candidate-cert.txt
+          python3 - <<'PY'
+          import pathlib, re
+          digests = re.findall(r'certificate SHA-256 digest:\s*([0-9a-fA-F]{64})\b', pathlib.Path('candidate-cert.txt').read_text(), re.IGNORECASE)
+          assert digests and set(d.lower() for d in digests) == {'fe8c1f2dfa55b22abd37002a448fdc4759b15cc71f432f006fb9aa6ee659978f'}, 'TEST signing certificate mismatch'
+          PY
+          "$TOOLS/aapt" dump badging candidate/warehouse-test.apk > badging.txt
+          gh api --paginate "repos/$REPO/releases?per_page=100" --jq '.[].tag_name' > tags.txt
+          python3 - <<'PY'
+          import json, os, pathlib, re
+          b = int(os.environ['BUILD'])
+          digest = os.environ['DIGEST']
+          m = re.search(r"package: name='([^']+)' versionCode='([^']+)' versionName='([^']+)'", pathlib.Path('badging.txt').read_text())
+          assert m and m[1] == 'com.example.warehouse_manager.dev' and int(m[2]) == b
+          assert re.fullmatch(r'\d+\.\d+\.\d+', m[3])
+          meta = json.loads(pathlib.Path('candidate/version.json').read_text())
+          assert meta == dict(applicationId=m[1], version=m[3], buildNumber=b, apkUrl=f'https://github.com/zooom4ik1337-cell/warehouse-test-updates/releases/download/test-{b}/warehouse-test.apk', sha256=digest)
+          assert pathlib.Path('candidate/sha256.txt').read_text().split()[0] == digest
+          for tag in pathlib.Path('tags.txt').read_text().splitlines():
+              if tag == f'test-{b}':
+                  continue
+              match = re.fullmatch(r'(?:test|preview-build)-(\d+)', tag)
+              assert not match or int(match[1]) < b
+          PY
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$PUBLISH" != true ]]; then
+            echo "Verification complete; no release published." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          gh release edit "$TAG" -R "$REPO" --draft=false --latest
+          test "$(gh api "repos/$REPO/releases/latest" --jq .tag_name)" = "$TAG"
